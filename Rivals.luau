@@ -92,40 +92,6 @@ local StarterGui        = game:GetService("StarterGui")
 
 local LP = Players.LocalPlayer
 
-local function isRivals()
-    local modules = ReplicatedStorage:FindFirstChild("Modules")
-    if not modules then return false end
-    return modules:FindFirstChild("CosmeticLibrary") ~= nil
-       and modules:FindFirstChild("ReplicatedClass") ~= nil
-end
-
-local function waitForGameReady()
-    local cfg = CONFIG.Misc
-
-    if not game:IsLoaded() then
-        game.Loaded:Wait()
-    end
-
-    local deadline = os.clock() + cfg.ReadyTimeout
-
-    if not LP:FindFirstChild("PlayerScripts") then
-        repeat task.wait(0.25) until LP:FindFirstChild("PlayerScripts") or os.clock() > deadline
-    end
-
-    if not LP.Character then
-        repeat task.wait(0.25) until LP.Character or os.clock() > deadline
-    end
-
-    local hum
-    repeat
-        hum = LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
-        if hum then break end
-        task.wait(0.25)
-    until os.clock() > deadline
-
-    task.wait(cfg.StartupDelay)
-end
-
 local function log(...)
     if CONFIG.Misc.ConsoleLogs then print("[RivalsVisuals]", ...) end
 end
@@ -139,6 +105,82 @@ local function notify(msg)
             Title = "Rivals Visuals", Text = msg, Duration = 5,
         })
     end)
+end
+
+local function isRivals()
+    local modules = ReplicatedStorage:FindFirstChild("Modules")
+    if not modules then return false end
+    return modules:FindFirstChild("CosmeticLibrary") ~= nil
+       and modules:FindFirstChild("ReplicatedClass") ~= nil
+end
+
+local TARGET_MODULES = {
+    "CosmeticLibrary", "ReplicatedClass", "ItemLibrary", "Utility", "PlayerDataUtility",
+}
+
+local function getTargetModules()
+    local modules = ReplicatedStorage:FindFirstChild("Modules")
+    if not modules then return {} end
+    local out = {}
+    for _, name in ipairs(TARGET_MODULES) do
+        local m = modules:FindFirstChild(name)
+        if m then out[#out+1] = m end
+    end
+    return out
+end
+
+local function allTargetsLoaded(targets)
+    local loaded = {}
+    for _, m in ipairs(getloadedmodules()) do loaded[m] = true end
+    for _, m in ipairs(targets) do
+        if not loaded[m] then return false end
+    end
+    return #targets > 0
+end
+
+local function waitForGameReady()
+    local cfg = CONFIG.Misc
+    local deadline = os.clock() + cfg.ReadyTimeout
+
+    if not game:IsLoaded() then
+        game.Loaded:Wait()
+    end
+
+    while not LP:FindFirstChild("PlayerScripts") and os.clock() < deadline do
+        task.wait(0.25)
+    end
+
+    while not LP.Character and os.clock() < deadline do
+        task.wait(0.25)
+    end
+
+    while os.clock() < deadline do
+        local char = LP.Character
+        if char and char:FindFirstChildOfClass("Humanoid") then break end
+        task.wait(0.25)
+    end
+
+    -- The real hazard is being the FIRST to require a module: if our require
+    -- errors, Luau caches that failure and the game's own require fails forever.
+    -- When the executor exposes getloadedmodules we can wait for proof that the
+    -- game has already required them, instead of guessing with a delay.
+    if typeof(getloadedmodules) == "function" then
+        local targets = getTargetModules()
+        while os.clock() < deadline do
+            local ok, done = pcall(allTargetsLoaded, targets)
+            if ok and done then
+                log("Game finished requiring its modules — safe to hook.")
+                return true
+            end
+            if not ok then break end
+            targets = getTargetModules()
+            task.wait(0.25)
+        end
+        warnLog("Timed out waiting for the game's modules; falling back to a delay.")
+    end
+
+    task.wait(cfg.StartupDelay)
+    return false
 end
 
 local SkinChanger = {}
@@ -278,7 +320,21 @@ do
 
         local function isLocalViewModel(o)
             if type(o) ~= "table" then return false end
-            return rawget(o, "ClientItem") ~= nil and rawget(o, "Equipped") ~= nil
+            if rawget(o, "Equipped") == nil then return false end
+            local ci = rawget(o, "ClientItem")
+            if type(ci) ~= "table" then return false end
+
+            local ok, isLocal = pcall(function()
+                local cf = ci.ClientFighter
+                if type(cf) ~= "table" then return nil end
+                if cf.IsLocalPlayer ~= nil then
+                    return cf.IsLocalPlayer and true or false
+                end
+                if cf.Player ~= nil then return cf.Player == LP end
+                return nil
+            end)
+
+            return ok and isLocal == true
         end
 
         local originalGet = RC.Get
